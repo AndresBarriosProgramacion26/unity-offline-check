@@ -11,6 +11,7 @@ It makes two passes, as Unity itself compiles the game twice:
 Each pass gets a folder under WORK with one csproj per assembly and an all.csproj that references them all.
 """
 import argparse, glob, json, os, re, sys
+from graphlib import CycleError, TopologicalSorter
 from xml.sax.saxutils import escape, quoteattr
 
 PLAYER_PLATFORMS = {"WindowsStandalone64", "Standalone"}
@@ -348,16 +349,30 @@ def main():
         names_built = set()
         all_asms = dict(included)
         all_asms.update(thirdparty)
+        references = {
+            name: [resolve(r) for r in asm.data.get("references", [])]
+            if asm.kind == "project" else asm.refs
+            for name, asm in all_asms.items()
+        }
+        project_refs = {
+            name: [r for r in refs if r in all_asms]
+            for name, refs in references.items()
+        }
+        try:
+            TopologicalSorter(project_refs).prepare()
+        except CycleError as exc:
+            # graphlib reports edges from prerequisites to dependants.
+            cycle = " -> ".join(reversed(exc.args[1]))
+            raise ValueError(f"cyclic assembly references in {pass_name} pass: {cycle}") from exc
 
         def build(asm):
-            refs, dlls = [], list(asm.dlls)
+            refs, dlls = project_refs[asm.name], list(asm.dlls)
             if asm.kind == "project":
                 d = asm.data
-                for r in d.get("references", []):
-                    r = resolve(r)
+                for r in references[asm.name]:
                     if r in all_asms:
-                        refs.append(r)
-                    elif r in project_asms:
+                        continue
+                    if r in project_asms:
                         problems.append("%s references %s, which does not apply to the %s pass" % (asm.name, r, pass_name))
                     else:
                         problems.append("%s references %s, which this script does not know (add it to generate_projects.py)" % (asm.name, r))
@@ -378,7 +393,6 @@ def main():
                     dlls.append(newtonsoft)  # Unity auto-references the project's Newtonsoft package
                 extra = version_defines(asm)
             else:
-                refs = [r for r in asm.refs if r in all_asms]
                 extra = list(asm.defines)
             dlls = list(dict.fromkeys(dlls))
             write_csproj(asm, refs, dlls, asm.engine, asm.editor, asm.files, extra)
