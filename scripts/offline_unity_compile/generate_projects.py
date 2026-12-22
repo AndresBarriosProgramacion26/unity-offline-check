@@ -134,15 +134,27 @@ def main():
     manifest = read_json(manifest_path).get("dependencies", {}) if os.path.isfile(manifest_path) else {}
     packages = set(manifest) | {"Unity"}
 
-    # --- find project asmdefs -------------------------------------------------------------------
-    asmdefs = []
+    # --- find project asmdefs and asmrefs -------------------------------------------------------------------
+    asmdefs, asmrefs = [], []
     for dirpath, dirnames, filenames in os.walk(assets):
         dirnames[:] = [d for d in dirnames if not d.endswith("~") and not d.startswith(".")]
         for fn in filenames:
             if fn.endswith(".asmdef"):
                 asmdefs.append(os.path.join(dirpath, fn))
+            elif fn.endswith(".asmref"):
+                asmrefs.append(os.path.join(dirpath, fn))
     guid_to_name = {}
     project_asms = {}
+    folder_owners = {}
+    assembly_assets = {}
+
+    def register_folder(path, asm):
+        folder = os.path.dirname(path)
+        if folder in assembly_assets:
+            raise ValueError(f"multiple assembly assets in {folder}: {assembly_assets[folder]} and {path}")
+        assembly_assets[folder] = path
+        folder_owners[folder] = asm
+
     for path in asmdefs:
         data = read_json(path)
         if not isinstance(data, dict):
@@ -160,42 +172,46 @@ def main():
                 f"duplicate assembly name {name!r}: {project_asms[name].path} and {path}"
             )
         asm = Asm(name, os.path.dirname(path), data, path=path)
+        register_folder(path, asm)
         project_asms[asm.name] = asm
         meta = path + ".meta"
         if os.path.exists(meta):
             m = re.search(r"guid:\s*([0-9a-f]{32})", open(meta, encoding="utf-8").read())
             if m:
                 guid_to_name[m.group(1)] = asm.name
-    asm_roots = sorted((x.root for x in project_asms.values()), key=len, reverse=True)
+    def resolve(ref):
+        if ref.startswith("GUID:"):
+            return guid_to_name.get(ref[5:], ref)
+        return ref
 
-    def owner_asm_dir(cs_path):
-        for r in asm_roots:
-            if cs_path.startswith(r + os.sep):
-                return r
-        return None
+    for path in asmrefs:
+        data = read_json(path)
+        ref = data.get("reference") if isinstance(data, dict) else None
+        if not isinstance(ref, str) or not ref.strip():
+            raise ValueError(f"{path}: expected a non-empty assembly reference")
+        target = project_asms.get(resolve(ref))
+        if target is None:
+            raise ValueError(f"{path}: unknown assembly definition {ref!r}")
+        register_folder(path, target)
 
-    # code under Assets with no asmdef goes into Assembly-CSharp(-Editor), as Unity does
+    # Walk parents first: the nearest asmdef or asmref overrides an inherited owner.
+    # Code with no owner goes into Assembly-CSharp(-Editor), as Unity does.
     loose, loose_editor = [], []
     for dirpath, dirnames, filenames in os.walk(assets):
         dirnames[:] = [d for d in dirnames if not d.endswith("~") and not d.startswith(".")]
+        owner = folder_owners.setdefault(dirpath, folder_owners.get(os.path.dirname(dirpath)))
         for fn in filenames:
-            if fn.endswith(".cs"):
-                p = os.path.join(dirpath, fn)
-                if owner_asm_dir(p) is None:
-                    (loose_editor if os.sep + "Editor" + os.sep in p[len(assets):] + os.sep else loose).append(p)
-
-    def cs_files(root, skip_dirs):
-        files = []
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if not d.endswith("~") and not d.startswith(".")
-                           and os.path.join(dirpath, d) not in skip_dirs]
-            files += [os.path.join(dirpath, f) for f in filenames if f.endswith(".cs")]
-        return sorted(files)
-
-    nested = {}
+            if not fn.endswith(".cs"):
+                continue
+            p = os.path.join(dirpath, fn)
+            if owner is not None:
+                owner.files.append(p)
+            elif os.sep + "Editor" + os.sep in p[len(assets):] + os.sep:
+                loose_editor.append(p)
+            else:
+                loose.append(p)
     for asm in project_asms.values():
-        nested[asm.root] = {r for r in asm_roots if r != asm.root and r.startswith(asm.root + os.sep)}
-        asm.files = cs_files(asm.root, nested[asm.root])
+        asm.files.sort()
 
     summary = {"passes": []}
     for pass_name in ("editor", "player"):
@@ -307,11 +323,6 @@ def main():
                 if vd.get("name") in packages or vd.get("name", "").startswith("com.unity.modules."):
                     out_defs.append(validate_define_symbol(vd.get("define"), asm.path or asm.name))
             return out_defs
-
-        def resolve(ref):
-            if ref.startswith("GUID:"):
-                ref = guid_to_name.get(ref[5:], ref)
-            return ref
 
         def write_csproj(asm, refs, dlls, engine, editor_asm, files, extra_defines):
             d = defines + extra_defines
