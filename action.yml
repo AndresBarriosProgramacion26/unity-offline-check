@@ -20,6 +20,10 @@ inputs:
       Leave empty for the script's default (ubuntu-6000.3.28f1-base-3).
     required: false
     default: ""
+  sarif-directory:
+    description: "Optional directory for meta.sarif and/or shaders.sarif (meta, shaders, all)."
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -30,6 +34,7 @@ runs:
         UOC_COMMAND: ${{ inputs.command }}
         UOC_PROJECT: ${{ inputs.project }}
         UOC_IMAGE_TAG: ${{ inputs.image-tag }}
+        UOC_SARIF_DIR: ${{ inputs.sarif-directory }}
         UOC_ROOT: ${{ github.action_path }}
       run: |
         set -u -o pipefail
@@ -40,12 +45,31 @@ runs:
           csharp_args+=(--image-tag "$UOC_IMAGE_TAG")
         fi
 
+        # A separate report per check keeps each file valid SARIF.
+        report_dir="${UOC_SARIF_DIR:-}"
+        if [ -n "$report_dir" ]; then
+          case "$UOC_COMMAND" in
+            meta|shaders|all) mkdir -p -- "$report_dir" || exit 2 ;;
+            *) echo "::error::SARIF reports are supported for meta, shaders, or all."; exit 2 ;;
+          esac
+        fi
+
+        run_check() {
+          local check="$1"
+          shift
+          if [ -n "$report_dir" ]; then
+            "$cli" "$check" "$@" --sarif > "$report_dir/$check.sarif"
+          else
+            "$cli" "$check" "$@"
+          fi
+        }
+
         case "$UOC_COMMAND" in
           meta)
-            "$cli" meta --assets "$UOC_PROJECT/Assets"
+            run_check meta --assets "$UOC_PROJECT/Assets"
             ;;
           shaders)
-            "$cli" shaders --project "$UOC_PROJECT"
+            run_check shaders --project "$UOC_PROJECT"
             ;;
           csharp)
             "$cli" csharp "${csharp_args[@]}"
@@ -53,10 +77,10 @@ runs:
           all)
             status=0
             echo "== [1/3] Checking Unity .meta files =="
-            "$cli" meta --assets "$UOC_PROJECT/Assets" || status=$?
+            run_check meta --assets "$UOC_PROJECT/Assets" || status=$?
             echo ""
             echo "== [2/3] Checking Unity shaders =="
-            "$cli" shaders --project "$UOC_PROJECT" || status=$?
+            run_check shaders --project "$UOC_PROJECT" || status=$?
             echo ""
             echo "== [3/3] Compile-checking Unity C# (Editor + Player) =="
             "$cli" csharp "${csharp_args[@]}" || status=$?

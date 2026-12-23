@@ -43,6 +43,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from sarif_report import result as sarif_result, write_report
+
 ROOT = Path(__file__).resolve().parents[1]
 STUBS = ROOT / "shader_stubs"
 WINDOWS_KITS = Path("/mnt/c/Program Files (x86)/Windows Kits/10/bin")
@@ -527,7 +529,7 @@ def compile_errors(failures):
             yield path, int(line), int(column), message
 
 
-def print_json(status, compiler, root, covered=(), errors=()):
+def structured_errors(root, covered, errors):
     def project_path(path):
         return path.relative_to(root).as_posix() if path.is_relative_to(root) else path.as_posix()
 
@@ -536,15 +538,43 @@ def print_json(status, compiler, root, covered=(), errors=()):
     for path, line, column, message in errors:
         file = paths.get(path) or (project_path(Path(path)) if path else None)
         diagnostics.append((file, line, column, message))
+    return paths, list(dict.fromkeys(diagnostics))
+
+
+def print_json(status, compiler, root, covered=(), errors=()):
+    paths, diagnostics = structured_errors(root, covered, errors)
     print(json.dumps({
         "status": status,
         "compiler": compiler_kind(compiler) if compiler else None,
         "files": sorted(paths.values()),
         "errors": [
             {"file": file, "line": line, "column": column, "message": message}
-            for file, line, column, message in dict.fromkeys(diagnostics)
+            for file, line, column, message in diagnostics
         ],
     }))
+
+
+SHADER_RULES = {"shader-error": "Offline shader compilation or source validation failed"}
+
+
+def print_sarif(status, compiler, root, covered=(), errors=()):
+    _, diagnostics = structured_errors(root, covered, errors)
+    results, notifications = [], []
+    if status == "skipped":
+        notifications.append(("warning", "No offline shader compiler was available; checks were skipped."))
+    for file, line, column, message in diagnostics:
+        if not file:
+            notifications.append(("error", message))
+            continue
+        path = Path(file)
+        if not path.is_absolute():
+            # JSON diagnostics use project-relative paths when possible. A compiler
+            # can also report a path relative to the current working directory.
+            if (root / path).exists() or not path.exists():
+                path = root / path
+        results.append(sarif_result("shader-error", message, path, line, column))
+    write_report("unity-offline-check shaders", SHADER_RULES, results, notifications,
+                 successful=not any(level == "error" for level, _ in notifications))
 
 
 def main(argv=None) -> int:
@@ -562,8 +592,11 @@ def main(argv=None) -> int:
                         help="directory under --project to scan for shaders (default: Assets)")
     parser.add_argument("--jobs", type=int, default=None,
                         help="compiler processes to run at once (default: 4 for WSL Windows .exe, else up to 8)")
-    parser.add_argument("--json", action="store_true",
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true",
                         help="report status, compiler, files and error locations as JSON instead of text")
+    output.add_argument("--sarif", action="store_true",
+                        help="report errors as SARIF 2.1.0 instead of text")
     parser.add_argument("--list-files", action="store_true",
                         help="print the .shader and .hlsl files found under the assets directory and exit; "
                              "needs no compiler")
@@ -572,8 +605,10 @@ def main(argv=None) -> int:
     verbosity.add_argument("-q", "--quiet", action="store_true",
                            help="print only errors and the final result line")
     args = parser.parse_args(argv)
-    if args.list_files and (args.paths or args.json):
-        parser.error("--list-files cannot be combined with file paths or --json")
+    if args.list_files and (args.paths or args.json or args.sarif):
+        parser.error("--list-files cannot be combined with file paths or --json or --sarif")
+    report = print_sarif if args.sarif else print_json
+    structured = args.json or args.sarif
     start = time.monotonic()
     unity_root = (args.project if args.project is not None else default_unity_root()).resolve()
 
@@ -584,11 +619,11 @@ def main(argv=None) -> int:
 
     compiler, how = find_compiler(args.compiler)
     if compiler is None:
-        if args.json:
+        if structured:
             if args.require_compiler:
-                print_json("failed", None, unity_root, errors=[(None, None, None, f"no shader compiler ({how})")])
+                report("failed", None, unity_root, errors=[(None, None, None, f"no shader compiler ({how})")])
                 return 2
-            print_json("skipped", None, unity_root)
+            report("skipped", None, unity_root)
             return 0
         if args.require_compiler:
             print(f"offline_shader_compile: FAILED: no shader compiler ({how}) and --require-compiler was given.",
@@ -606,8 +641,8 @@ def main(argv=None) -> int:
         for p in args.paths:
             if p.suffix not in SOURCE_SUFFIXES or not p.is_file():
                 message = f"not a .shader or .hlsl file: {p}"
-                if args.json:
-                    print_json("failed", compiler, unity_root, errors=[(str(p), None, None, message)])
+                if structured:
+                    report("failed", compiler, unity_root, errors=[(str(p), None, None, message)])
                 else:
                     print(f"offline_shader_compile: {message}", file=sys.stderr)
                 return 2
@@ -644,8 +679,8 @@ def main(argv=None) -> int:
             jobs += shader_jobs(s, roots)
         jobs += [standalone_hlsl_job(p, roots) for p in standalone]
     except ShaderError as exc:
-        if args.json:
-            print_json("failed", compiler, unity_root, errors=[(str(exc.path), exc.line, None, exc.message)])
+        if structured:
+            report("failed", compiler, unity_root, errors=[(str(exc.path), exc.line, None, exc.message)])
         else:
             print(f"offline_shader_compile: FAILED: {exc}", file=sys.stderr)
         return 1
@@ -664,13 +699,13 @@ def main(argv=None) -> int:
                        for i, job in enumerate(jobs)]
             for future in futures:
                 job, code, output = future.result()
-                if args.verbose and not args.json:
+                if args.verbose and not structured:
                     print(("ok   " if code == 0 else "FAIL ") + job_label(job))
                 if code != 0:
                     failures.append((job, output))
 
-    if args.json:
-        print_json("failed" if failures else "passed", compiler, unity_root, covered, compile_errors(failures))
+    if structured:
+        report("failed" if failures else "passed", compiler, unity_root, covered, compile_errors(failures))
         return int(bool(failures))
 
     gap = "" if args.quiet else "\n"

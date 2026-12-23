@@ -101,6 +101,46 @@ The action runs the same scripts as the CLI, so the [requirements](#requirements
 
 ---
 
+## SARIF reports for GitHub Code Scanning
+
+Run from the repository root so report locations match checked-in files. The `meta` and `shaders`
+subcommands support `--sarif`, writing one SARIF 2.1.0 document to stdout. Redirect each check into
+its own report. The usual exit codes still apply.
+
+```bash
+./unity-offline-check meta --project ./unity --sarif > meta.sarif
+./unity-offline-check shaders --project ./unity --sarif > shaders.sarif
+```
+
+For GitHub Actions, set the optional `sarif-directory` input. The action writes a separate
+`meta.sarif` and/or `shaders.sarif` under that directory. With `command: all`, C# checking still
+runs normally, with text output; C# SARIF is not supported. Upload the directory even if the
+offline check finds problems:
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+steps:
+  - uses: actions/checkout@v4
+  - uses: gocolts12/unity-offline-check@main
+    with:
+      command: all
+      project: unity
+      sarif-directory: sarif-reports
+  - uses: github/codeql-action/upload-sarif@v4
+    if: always()
+    with:
+      sarif_file: sarif-reports
+```
+
+Code Scanning must be available in the repository, and the workflow must have permission to upload
+results. A compiler skip is recorded as an execution notification; an absent required compiler still
+exits 2. Use `--sarif` instead of `--json`, and invoke individual subcommands when writing reports
+from the CLI.
+
+---
+
 ## pre-commit
 
 Any Unity repo using [`pre-commit`](https://pre-commit.com/) can run `.meta` and shader checks automatically before committing by adding this repo to `.pre-commit-config.yaml`:

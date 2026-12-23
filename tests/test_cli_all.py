@@ -69,3 +69,11 @@ def test_all_rejects_quiet_with_verbose_before_running_a_check(tmp_path):
     assert proc.returncode == 2
     assert "--quiet and --verbose cannot be used together" in proc.stderr
     assert not list(tmp_path.glob("*.log"))
+
+def test_all_rejects_sarif_before_writing_multiple_reports(tmp_path):
+    fake_install(tmp_path)
+    proc = subprocess.run(["bash", str(tmp_path / "unity-offline-check"), "all", "--sarif"],
+                          capture_output=True, text=True)
+    assert proc.returncode == 2
+    assert "--sarif requires the meta or shaders subcommand" in proc.stderr
+    assert not list(tmp_path.glob("*.log"))

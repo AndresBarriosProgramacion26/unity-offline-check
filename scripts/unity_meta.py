@@ -18,6 +18,8 @@ import re
 import sys
 from pathlib import Path
 
+from sarif_report import result as sarif_result, write_report
+
 DEFAULT_IGNORED = {"StreamingAssets/data", "StreamingAssets/data.meta"}
 
 
@@ -386,11 +388,20 @@ def _display(path: Path, root: Path) -> str:
         return path.as_posix()
 
 
+META_RULES = {
+    "missing-meta": "Unity asset has no .meta file",
+    "orphaned-meta": "Unity .meta file has no asset",
+    "duplicate-guid": "Unity .meta GUID is shared by multiple assets",
+}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check and generate Unity .meta files offline.")
     parser.add_argument("--assets", type=Path, default=None,
                         help="Path to the Unity Assets directory (default: ./Assets or ./unity/Assets)")
-    parser.add_argument("--json", action="store_true", help="Report missing, orphaned, and fixed paths as JSON")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="Report missing, orphaned, and fixed paths as JSON")
+    output.add_argument("--sarif", action="store_true", help="Report remaining findings as SARIF 2.1.0")
     parser.add_argument("--delete-orphans", action="store_true",
                         help="Delete orphaned .meta files except possible case-only renames")
     parser.add_argument("--fix", action="store_true",
@@ -405,7 +416,11 @@ def main(argv: list[str] | None = None) -> int:
 
     assets_dir = (args.assets if args.assets is not None else default_assets_dir()).resolve()
     if not assets_dir.is_dir():
-        print(f"unity_meta: Assets directory not found: {assets_dir}", file=sys.stderr)
+        message = f"unity_meta: Assets directory not found: {assets_dir}"
+        if args.sarif:
+            write_report("unity-offline-check meta", META_RULES, [], [("error", message)], successful=False)
+        else:
+            print(message, file=sys.stderr)
         return 2
 
     root = assets_dir.parent
@@ -429,7 +444,7 @@ def main(argv: list[str] | None = None) -> int:
                 retained.append(meta)
                 continue
             removed.append(display)
-            if not args.json and not args.quiet:
+            if not (args.json or args.sarif or args.quiet):
                 print(f"removed {display}")
         orphans = retained
     fixed = []
@@ -448,10 +463,23 @@ def main(argv: list[str] | None = None) -> int:
                 still_missing.append(path)
                 continue
             fixed.append(_display(meta, root))
-            if not args.json and not args.quiet:
+            if not (args.json or args.sarif or args.quiet):
                 print(f"wrote {_display(path, root)}.meta")
         missing = still_missing
     duplicates = duplicate_guids(assets_dir, ignored)
+    if args.sarif:
+        results = [
+            sarif_result("missing-meta", "Missing .meta: " + _display(path, root), path)
+            for path in missing
+        ] + [
+            sarif_result("orphaned-meta", "Orphaned .meta: " + _display(path, root), path)
+            for path in orphans
+        ] + [
+            sarif_result("duplicate-guid", f"Duplicate GUID {guid}: {', '.join(files)}", root / file)
+            for guid, files in duplicates.items() for file in files
+        ]
+        write_report("unity-offline-check meta", META_RULES, results)
+        return int(bool(results))
     if args.json:
         print(json.dumps({
             **({"removed": removed} if args.delete_orphans else {}),

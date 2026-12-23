@@ -19,6 +19,7 @@ Commands:
 Common options:
   --project DIR   Unity project root holding Assets/ (default: . or ./unity)
   -q, --quiet     Print only errors and each check's final PASS/FAIL line
+  --sarif         Emit one SARIF report (meta or shaders subcommand only)
   --version       Show the installed version
 
 Examples:
@@ -98,6 +99,10 @@ case "$CMD" in
         --keep)
           CSHARP_ARGS+=("$1")
           shift
+          ;;
+        --sarif)
+          echo "unity-offline-check: --sarif requires the meta or shaders subcommand" >&2
+          exit 2
           ;;
         --compiler|--assets-subdir|--jobs)
           SHADER_ARGS+=("$1" "$2")
